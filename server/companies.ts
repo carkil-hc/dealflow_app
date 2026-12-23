@@ -2,6 +2,7 @@ import { Router } from 'express';
 import sql from 'mssql';
 import { getPool } from './db.js';
 import { enqueueCollection, COLLECT_ON_STAGE } from './graphJobs.js';
+import { provisionCompanyFolder } from './sharepoint.js';
 
 // Read a company's current stage (null if it doesn't exist yet).
 async function currentStage(pool: sql.ConnectionPool, id: string): Promise<string | null> {
@@ -17,6 +18,36 @@ async function triggerOnStageEntry(pool: sql.ConnectionPool, id: string, prevSta
   if (newStage === COLLECT_ON_STAGE && prevStage !== COLLECT_ON_STAGE) {
     try { await enqueueCollection(pool, id); } catch (e) { console.error('[stage-trigger] enqueue failed:', e instanceof Error ? e.message : e); }
   }
+}
+
+// Store the provisioned SharePoint folder URL on the company row. Tolerant of the
+// company_folder column not existing yet (run the migration in schema.sql) — a
+// missing column never breaks the company save or the provisioning run.
+async function setCompanyFolder(pool: sql.ConnectionPool, id: string, url: string): Promise<void> {
+  try {
+    await pool.request()
+      .input('id', sql.NVarChar(50), id)
+      .input('folder', sql.NVarChar(1000), url)
+      .query('UPDATE companies SET company_folder=@folder WHERE id=@id');
+  } catch (e) {
+    console.error('[provision] could not store company_folder (run the schema.sql migration?):', e instanceof Error ? e.message : e);
+  }
+}
+
+// Scaffold the canonical SharePoint folder tree the first time a company appears
+// in the dealflow log, and write its URL back to the record. Fire-and-forget: it
+// never blocks or fails the company save (SharePoint is best-effort), and it is
+// idempotent, so a false "new" signal just re-ensures the existing tree.
+function triggerOnCreate(pool: sql.ConnectionPool, id: unknown, name: unknown, prevExisted: boolean): void {
+  if (prevExisted || typeof id !== 'string' || !id || typeof name !== 'string' || !name.trim()) return;
+  void (async () => {
+    try {
+      const url = await provisionCompanyFolder(name);
+      if (url) await setCompanyFolder(pool, id, url);
+    } catch (e) {
+      console.error('[provision] folder provisioning failed:', e instanceof Error ? e.message : e);
+    }
+  })();
 }
 
 // ── Row ⇄ Company mapping ──────────────────────────────────────────────────
@@ -47,6 +78,7 @@ export function rowToCompany(row: Record<string, any>) {
     attachments: JSON.parse(row.attachments || '[]'),
     history: JSON.parse(row.history || '[]'),
     ddAssessment: row.dd_assessment ? JSON.parse(row.dd_assessment) : undefined,
+    companyFolder: row.company_folder ?? undefined,
     // Present only on the lightweight list (attachments column not selected there).
     ...(row.has_attachments != null ? { hasAttachments: !!row.has_attachments } : {}),
     createdAt: row.created_at,
@@ -206,6 +238,7 @@ companiesRouter.post('/api/companies', async (req, res) => {
     const prev = await currentStage(pool, req.body?.id);
     await upsertOne(pool, req.body);
     await triggerOnStageEntry(pool, req.body?.id, prev, req.body?.stage);
+    triggerOnCreate(pool, req.body?.id, req.body?.name, prev !== null);
     res.json({ ok: true });
   } catch (err) {
     console.error(err);
@@ -239,6 +272,7 @@ companiesRouter.put('/api/companies/:id', async (req, res) => {
     const prev = await currentStage(pool, req.params.id);
     await upsertOne(pool, { ...req.body, id: req.params.id });
     await triggerOnStageEntry(pool, req.params.id, prev, req.body?.stage);
+    triggerOnCreate(pool, req.params.id, req.body?.name, prev !== null);
     res.json({ ok: true });
   } catch (err) {
     console.error(err);
