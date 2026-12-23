@@ -25,6 +25,7 @@ CREATE TABLE companies (
   attachments         NVARCHAR(MAX)  NOT NULL DEFAULT '[]',
   history             NVARCHAR(MAX)  NOT NULL DEFAULT '[]',
   dd_assessment       NVARCHAR(MAX),
+  company_folder      NVARCHAR(1000),
   created_at          NVARCHAR(30)   NOT NULL,
   updated_at          NVARCHAR(30)   NOT NULL,
   rejected_reason     NVARCHAR(500),
@@ -35,3 +36,4 @@ CREATE TABLE companies (
 -- Run whichever columns you don't already have:
 -- ALTER TABLE companies ADD strategy NVARCHAR(50) NULL;
 -- ALTER TABLE companies ADD dd_assessment NVARCHAR(MAX) NULL;
+-- ALTER TABLE companies ADD company_folder NVARCHAR(1000) NULL;  -- SharePoint company-folder URL, set by folder provisioning on company create

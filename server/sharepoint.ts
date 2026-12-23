@@ -1,4 +1,5 @@
 import { DefaultAzureCredential } from '@azure/identity';
+import { COMPANY_FOLDER_TAXONOMY } from './folderTaxonomy.js';
 
 // Reuse the App Service managed identity (same one used for SQL) to get a
 // Microsoft Graph app-only token. Requires the identity to have the Graph
@@ -167,4 +168,41 @@ export async function saveToSharePoint(companyName: string, fileName: string, ba
   const { driveId, itemId } = await resolveParentFolder();
   const companyFolderId = await ensureSubfolder(driveId, itemId, safeName(companyName));
   return uploadFile(driveId, companyFolderId, fileName, Buffer.from(base64, 'base64'), contentType);
+}
+
+// Get a driveItem's SharePoint web URL.
+async function itemWebUrl(driveId: string, itemId: string): Promise<string> {
+  const it = await graph(`/drives/${driveId}/items/${itemId}?$select=webUrl`);
+  return it?.webUrl as string;
+}
+
+// Ensure a `_README.txt` with the given body exists in a folder. Idempotent:
+// only written when absent, so re-provisioning never churns the file.
+async function ensureReadme(driveId: string, folderId: string, body: string): Promise<void> {
+  const kids = await graph(`/drives/${driveId}/items/${folderId}/children?$select=id,name,file&$top=999`);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const has = (kids?.value ?? []).some((c: any) => c.file && c.name === '_README.txt');
+  if (has) return;
+  await uploadFile(driveId, folderId, '_README.txt', Buffer.from(body, 'utf8'), 'text/plain; charset=utf-8');
+}
+
+// Provision a company's canonical DD folder tree under the app's configured
+// SharePoint parent: `<configured folder>/<company>/{01_DataRoom,…,06_HealthCap_Work}`,
+// each seeded with a `_README.txt` describing what belongs there (built from the
+// shared taxonomy). The base location is wherever the app's SharePoint grant
+// points (SHAREPOINT_* env) — to place new companies under ".../4. Screening",
+// point that grant at the Screening area.
+//
+// Fully idempotent (reuses ensureSubfolder's conflict-safe create and only writes
+// missing READMEs), so it is safe to call again for an existing company. Returns
+// the company folder's web URL, or null when SharePoint is not configured.
+export async function provisionCompanyFolder(companyName: string): Promise<string | null> {
+  if (!sharePointConfigured()) return null;
+  const { driveId, itemId } = await resolveParentFolder();
+  const companyFolderId = await ensureSubfolder(driveId, itemId, safeName(companyName));
+  for (const folder of COMPANY_FOLDER_TAXONOMY) {
+    const subId = await ensureSubfolder(driveId, companyFolderId, folder.key);
+    await ensureReadme(driveId, subId, `Put here: ${folder.purpose}\n`);
+  }
+  return itemWebUrl(driveId, companyFolderId);
 }
